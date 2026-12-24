@@ -51,6 +51,7 @@ test('manifest.json is valid JSON with version 1.4.1', () => {
 
 test('background.js gates keepAwake and handles delay/keep-awake messages', async () => {
   const updated = [];
+  const autoDisc = new Map([[1, true], [2, true], [3, true]]);
   let messageHandler = null;
   const chrome = {
     alarms: {
@@ -66,8 +67,11 @@ test('background.js gates keepAwake and handles delay/keep-awake messages', asyn
     tabs: {
       onActivated: { addListener() {} },
       async query() { return []; },
-      async get(id) { return { id, active: true, autoDiscardable: true }; },
-      async update(id, props) { updated.push({ id, props }); },
+      async get(id) { return { id, active: true, autoDiscardable: autoDisc.get(id) ?? true }; },
+      async update(id, props) {
+        if ('autoDiscardable' in props) autoDisc.set(id, props.autoDiscardable);
+        updated.push({ id, props });
+      },
       async sendMessage() {},
     },
   };
@@ -96,13 +100,21 @@ test('background.js gates keepAwake and handles delay/keep-awake messages', asyn
   assert.deepEqual(plain(resp2), { active: true });
   assert.deepEqual(plain(updated), [{ id: 2, props: { autoDiscardable: false } }]);
 
-  // direct keep-awake message sets autoDiscardable:false
+  // direct keep-awake message awaits update and sets autoDiscardable:false
   const resp3 = await new Promise(resolve => {
-    const keep = messageHandler({ type: 'keep-awake' }, { tab: { id: 3, autoDiscardable: true } }, resolve);
-    assert.equal(keep, false);
+    const keep = messageHandler({ type: 'keep-awake', enabled: true }, { tab: { id: 3 } }, resolve);
+    assert.equal(keep, true);
   });
   assert.deepEqual(plain(resp3), { ok: true });
   assert.deepEqual(plain(updated[1]), { id: 3, props: { autoDiscardable: false } });
+
+  // keep-awake enabled:false restores autoDiscardable:true
+  const resp3b = await new Promise(resolve => {
+    const keep = messageHandler({ type: 'keep-awake', enabled: false }, { tab: { id: 3 } }, resolve);
+    assert.equal(keep, true);
+  });
+  assert.deepEqual(plain(resp3b), { ok: true });
+  assert.deepEqual(plain(updated[2]), { id: 3, props: { autoDiscardable: true } });
 
   // delay message resolves ok
   const resp4 = await new Promise(resolve => {
@@ -112,7 +124,7 @@ test('background.js gates keepAwake and handles delay/keep-awake messages', asyn
   assert.deepEqual(plain(resp4), { ok: true });
 });
 
-function createContentHarness({ search = '', criteria = [], isDeleted = false, tables = [], session = {}, storage = {}, sendMessageImpl }) {
+function createContentHarness({ search = '', criteria = [], isDeleted = false, tables = [], session = {}, storage = {}, sendMessageImpl, buttons = [], getModals = () => [], fastTimers = false }) {
   const store = makeChromeStorage({ enabled: true, autoRefresh: true, refreshSeconds: 60, ...storage });
   const sessionData = { ...session };
   const replacedUrls = [];
@@ -133,7 +145,7 @@ function createContentHarness({ search = '', criteria = [], isDeleted = false, t
   const document = {
     activeElement: null,
     documentElement: {},
-    contains() { return true; },
+    contains(el) { return el?._detached ? false : true; },
     dispatchEvent() {},
     querySelectorAll(sel) {
       if (sel === '[name^="criteria["]') return criteriaEls;
@@ -142,8 +154,8 @@ function createContentHarness({ search = '', criteria = [], isDeleted = false, t
       if (sel === 'table tbody input[type="checkbox"]:checked') {
         return tables.flatMap(t => (t._rows || []).flatMap(r => (r._cb && r._cb.checked ? [r._cb] : [])));
       }
-      if (sel.includes('.modal.show')) return [];
-      if (sel === 'button,a,[role="button"]') return [];
+      if (sel.includes('.modal.show')) return getModals();
+      if (sel === 'button,a,[role="button"]') return buttons;
       return [];
     },
   };
@@ -197,6 +209,7 @@ function createContentHarness({ search = '', criteria = [], isDeleted = false, t
     }
   }
 
+  let bootstrapped = false;
   const sandbox = {
     window: windowObj,
     document,
@@ -212,16 +225,18 @@ function createContentHarness({ search = '', criteria = [], isDeleted = false, t
     Event: class {},
     console: { info() {} },
     Date,
-    setTimeout(fn) { return setTimeout(fn, 0); }, // overridden below for non-initial
+    setTimeout(fn, ms) {
+      if (!bootstrapped || !fastTimers) return 1;
+      return setTimeout(fn, Math.min(ms, 5));
+    },
     clearTimeout,
     setInterval() { return 1; },
     clearInterval() {},
     queueMicrotask,
   };
-  // Prevent the initial 1500ms setTimeout(scan, 1500) from racing our explicit trigger
-  sandbox.setTimeout = () => 1;
 
   vm.runInNewContext(readSrc('content.js'), sandbox);
+  bootstrapped = true;
 
   async function trigger(type) {
     return new Promise(resolve => {
@@ -259,10 +274,10 @@ test('content.js pinFilterInUrl strips reset=reset and sends keep-awake on Novo 
   assert.ok(h.replacedUrls[0].includes('sort=19'));
   assert.ok(h.replacedUrls[0].includes('is_deleted=0'));
   assert.ok(h.replacedUrls[0].includes('criteria%5B0%5D%5Bvalue%5D=1'));
-  assert.ok(h.sentMessages.some(m => m.type === 'keep-awake'));
+  assert.ok(h.sentMessages.some(m => m.type === 'keep-awake' && m.enabled === true));
 });
 
-test('content.js locks immediately to non-Novo when status criterion is definitive non-1', async () => {
+test('content.js locks immediately to non-Novo when status criterion is definitive non-1 and releases keep-awake', async () => {
   const h = createContentHarness({
     criteria: [
       { name: 'criteria[0][field]', value: '12' },
@@ -274,11 +289,12 @@ test('content.js locks immediately to non-Novo when status criterion is definiti
 
   await h.runTick();
   assert.match(h.store.data.lastMessage || '', /saiu da lista de chamados Novo/i);
-  assert.ok(!h.sentMessages.some(m => m.type === 'keep-awake'));
+  assert.ok(!h.sentMessages.some(m => m.type === 'keep-awake' && m.enabled !== false));
+  assert.ok(h.sentMessages.some(m => m.type === 'keep-awake' && m.enabled === false));
 });
 
-test('content.js waits during grace window when status criterion value is still empty', async () => {
-  const h = createContentHarness({
+test('content.js waits during grace window when status criterion value or searchtype is still empty', async () => {
+  const h1 = createContentHarness({
     criteria: [
       { name: 'criteria[0][field]', value: '12' },
       { name: 'criteria[0][searchtype]', value: 'equals' },
@@ -286,9 +302,18 @@ test('content.js waits during grace window when status criterion value is still 
     ],
     session: { glpiPlanejadorNaListaNovo: '1' },
   });
+  await h1.runTick();
+  assert.equal(h1.store.data.lastMessage, undefined);
 
-  await h.runTick();
-  assert.equal(h.store.data.lastMessage, undefined);
+  const h2 = createContentHarness({
+    criteria: [
+      { name: 'criteria[0][field]', value: '12' },
+      { name: 'criteria[0][value]', value: '1' },
+    ],
+    session: { glpiPlanejadorNaListaNovo: '1' },
+  });
+  await h2.runTick();
+  assert.equal(h2.store.data.lastMessage, undefined);
 });
 
 test('content.js does not burn ticket attempts on pre-send UI failure and keeps max 5 logs', async () => {
@@ -322,17 +347,17 @@ test('content.js does not burn ticket attempts on pre-send UI failure and keeps 
     tables: [table],
   });
 
-  // Trigger 3 forced runs where Actions button is missing (pre-send failure)
+  // Trigger 6 forced runs where Actions button is missing (pre-send failure)
   for (let i = 0; i < 6; i++) {
     await h.runNow();
   }
   assert.equal(h.sessionData.glpiPlanejadorTentativas, undefined);
   assert.equal(rowCb.checked, false);
-  assert.match(h.store.data.lastMessage, /botão Ações/);
+  assert.match(h.store.data.lastMessage, /botão Ações.*pausado por 10 min/);
   assert.equal(h.store.data.lastLogs.length, 5);
 });
 
-test('popup.js preserves active secs input and keeps wrong-tab run error local', async () => {
+test('popup.js preserves active secs input, deduplicates history, and keeps wrong-tab run error local', async () => {
   const elements = {};
   const makeEl = (id, props = {}) => {
     const listeners = {};
@@ -386,9 +411,10 @@ test('popup.js preserves active secs input and keeps wrong-tab run error local',
 
   // Active secs input must not be overwritten by refresh()
   assert.equal(elements.secs.value, '42');
-  // History must be rendered and visible when >1 entries exist
+  // History renders only previous entries (no duplication of logs[0])
   assert.equal(elements.historyBox.hidden, false);
-  assert.equal(elements.history.children.length, 2);
+  assert.equal(elements.history.children.length, 1);
+  assert.equal(elements.history.children[0].textContent, 'Anterior · 08:59');
 
   // Clicking run on a non-GLPI tab shows local warning without overwriting storage
   await elements.run.trigger('click');
@@ -501,4 +527,214 @@ test('content.js maybeRefresh ignores checked checkboxes in hidden or non-ticket
   } finally {
     Date.now = origNow;
   }
+});
+
+test('content.js persists pre-send backoff across reloads and pauses for 10 min after 4 failures', async () => {
+  const makeTicketTable = () => {
+    const rowCb = { checked: false, disabled: false, name: 'item[Ticket][88]', click() { this.checked = !this.checked; } };
+    const row = {
+      offsetWidth: 100,
+      cells: [{ innerText: '88' }, { innerText: 'Novo' }],
+      _cb: rowCb,
+      closest() { return this; },
+      querySelector(sel) {
+        if (sel.includes(':checked')) return rowCb.checked ? rowCb : null;
+        return sel.includes('checkbox') ? rowCb : null;
+      },
+    };
+    rowCb.closest = () => row;
+    return {
+      offsetWidth: 100,
+      _rows: [row],
+      querySelectorAll(sel) {
+        if (sel === 'thead tr') return [{ cells: [{ innerText: 'ID' }, { innerText: 'Status' }] }];
+        if (sel === 'tbody tr') return [row];
+        return [];
+      },
+    };
+  };
+
+  const criteria = [
+    { name: 'criteria[0][field]', value: '12' },
+    { name: 'criteria[0][searchtype]', value: 'equals' },
+    { name: 'criteria[0][value]', value: '1' },
+  ];
+
+  const origNow = Date.now;
+  let now = 2000000;
+  Date.now = () => now;
+  try {
+    const h = createContentHarness({
+      criteria,
+      tables: [makeTicketTable()],
+      storage: { autoRefresh: true, refreshSeconds: 15 },
+    });
+
+    // Advance past refreshSeconds so premature reload would happen if backoff returned false on fail #2
+    now += 20000;
+    await h.runTick();
+    await new Promise(resolve => setImmediate(resolve));
+    await flush(15);
+    assert.equal(JSON.parse(h.sessionData.glpiPlanejadorPreEnvio).count, 1);
+
+    // Fail #2 triggers 1-min backoff
+    now += 5000;
+    await h.runTick();
+    await new Promise(resolve => setImmediate(resolve));
+    await flush(15);
+    assert.equal(JSON.parse(h.sessionData.glpiPlanejadorPreEnvio).count, 2);
+    assert.match(h.store.data.lastMessage, /aguardando 1 min/);
+
+    // Tick 5s later must honor 1-min wait without reloading prematurely or incrementing count
+    now += 5000;
+    await h.runTick();
+    await flush(15);
+    assert.equal(h.getReloaded(), 0);
+    assert.equal(JSON.parse(h.sessionData.glpiPlanejadorPreEnvio).count, 2);
+
+    // After 1 min, Fail #3 happens and allows a reload while still blocking retry for 1 min
+    now += 60000;
+    await h.runTick();
+    await new Promise(resolve => setImmediate(resolve));
+    await flush(15);
+    assert.equal(JSON.parse(h.sessionData.glpiPlanejadorPreEnvio).count, 3);
+
+    now += 5000;
+    await h.runTick();
+    await flush(15);
+    assert.equal(h.getReloaded(), 1);
+
+    // Simulate reload with persisted sessionStorage: still blocked before 1 min elapses
+    const hAfterReload = createContentHarness({
+      criteria,
+      tables: [makeTicketTable()],
+      session: { ...h.sessionData },
+      storage: { autoRefresh: true, refreshSeconds: 15 },
+    });
+    await hAfterReload.runTick();
+    await flush(15);
+    assert.equal(JSON.parse(hAfterReload.sessionData.glpiPlanejadorPreEnvio).count, 3);
+
+    // After 1 min, Fail #4 hits 10-min pause
+    now += 60000;
+    await hAfterReload.runTick();
+    await new Promise(resolve => setImmediate(resolve));
+    await flush(15);
+    const st = JSON.parse(hAfterReload.sessionData.glpiPlanejadorPreEnvio);
+    assert.equal(st.count, 4);
+    assert.match(hAfterReload.store.data.lastMessage, /pausado por 10 min/);
+
+    // Even after another simulated reload 2 min later, must remain paused (no infinite loop)
+    now += 120000;
+    const hPaused = createContentHarness({
+      criteria,
+      tables: [makeTicketTable()],
+      session: { ...hAfterReload.sessionData },
+      storage: { autoRefresh: true, refreshSeconds: 15 },
+    });
+    await hPaused.runTick();
+    await flush(15);
+    assert.equal(JSON.parse(hPaused.sessionData.glpiPlanejadorPreEnvio).count, 4);
+    assert.equal(hPaused.store.data.lastMessage, undefined);
+  } finally {
+    Date.now = origNow;
+  }
+});
+
+test('content.js closes stuck modal after post-send timeout and ignores timeout when unloading', async () => {
+  function makeActionFlow(onSendClick) {
+    let modalOpen = false;
+    let closeClicks = 0;
+    const rowCb = { checked: false, disabled: false, name: 'item[Ticket][91]', click() { this.checked = !this.checked; } };
+    const row = {
+      offsetWidth: 100,
+      cells: [{ innerText: '91' }, { innerText: 'Novo' }],
+      _cb: rowCb,
+      closest() { return this; },
+      querySelector(sel) { return sel.includes('checkbox') ? rowCb : null; },
+    };
+    rowCb.closest = () => row;
+    const table = {
+      offsetWidth: 100,
+      _rows: [row],
+      querySelectorAll(sel) {
+        if (sel === 'thead tr') return [{ cells: [{ innerText: 'ID' }, { innerText: 'Status' }] }];
+        if (sel === 'tbody tr') return [row];
+        return [];
+      },
+    };
+    const makeOption = (value, textContent, groupLabel = '') => ({
+      value,
+      textContent,
+      selected: false,
+      parentElement: groupLabel ? { tagName: 'OPTGROUP', label: groupLabel } : null,
+    });
+    const makeSelect = (name, options) => ({
+      name,
+      value: '',
+      options,
+      dispatchEvent() {},
+    });
+    const actionSel = makeSelect('action', [makeOption('update', 'Atualizar')]);
+    const fieldSel = makeSelect('field', [makeOption('12', 'Status', 'Características')]);
+    const statusSel = makeSelect('status', [makeOption('3', 'Em atendimento (planejado)')]);
+    const sendBtn = {
+      offsetWidth: 50,
+      value: 'Enviar',
+      matches(s) { return s === 'input'; },
+      click() { onSendClick(); },
+    };
+    const closeBtn = {
+      click() { closeClicks++; modalOpen = false; },
+    };
+    const modal = {
+      offsetWidth: 200,
+      getAttribute() { return null; },
+      matches() { return false; },
+      querySelector(sel) { return sel.includes('.btn-close') ? closeBtn : null; },
+      querySelectorAll(sel) {
+        if (sel.includes('.modal-title')) return [{ innerText: 'Ações' }];
+        if (sel === 'select') return [actionSel, fieldSel, statusSel];
+        if (sel.includes('submit')) return [sendBtn];
+        return [];
+      },
+    };
+    const actionsBtn = {
+      offsetWidth: 50,
+      innerText: 'Ações',
+      closest() { return null; },
+      click() { modalOpen = true; },
+    };
+
+    const h = createContentHarness({
+      criteria: [
+        { name: 'criteria[0][field]', value: '12' },
+        { name: 'criteria[0][searchtype]', value: 'equals' },
+        { name: 'criteria[0][value]', value: '1' },
+      ],
+      tables: [table],
+      buttons: [actionsBtn],
+      getModals: () => (modalOpen ? [modal] : []),
+      fastTimers: true,
+    });
+    return { h, getModalOpen: () => modalOpen, getCloseClicks: () => closeClicks };
+  }
+
+  // Case 1: stuck modal times out without unloading -> dialog closed so next cycle is not deadlocked
+  const stuck = makeActionFlow(() => { /* modal stays open */ });
+  await stuck.h.runNow();
+  assert.equal(stuck.getCloseClicks(), 1);
+  assert.equal(stuck.getModalOpen(), false);
+  assert.match(stuck.h.store.data.lastMessage, /Falha após clicar em Enviar.*fechei a janela/);
+
+  // Case 2: beforeunload fires after send -> returns cleanly without error or closing dialog
+  let fireUnload;
+  const unloadingCase = makeActionFlow(() => { fireUnload(); });
+  fireUnload = () => {
+    for (const fn of unloadingCase.h.winListeners.beforeunload || []) fn();
+  };
+  await unloadingCase.h.runNow();
+  assert.equal(unloadingCase.getCloseClicks(), 0);
+  assert.doesNotMatch(unloadingCase.h.store.data.lastMessage || '', /Falha/);
+  assert.match(unloadingCase.h.store.data.lastMessage || '', /Enviando "Em atendimento \(planejado\)"/);
 });

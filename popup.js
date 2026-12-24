@@ -11,10 +11,11 @@ async function refresh(){
     ? `${d.lastMessage}${d.lastAt ? ' · ' + d.lastAt : ''}`
     : 'A extensão atua na lista de chamados (Assistência > Chamados) que estiver aberta.';
   const logs = Array.isArray(d.lastLogs) ? d.lastLogs : [];
+  const previous = logs.slice(1);
   const list = $('history');
   list.textContent = '';
-  if (logs.length > 1) {
-    for (const entry of logs) {
+  if (previous.length) {
+    for (const entry of previous) {
       const li = document.createElement('li');
       li.textContent = `${entry.msg}${entry.at ? ' · ' + entry.at : ''}`;
       list.appendChild(li);

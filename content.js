@@ -6,10 +6,12 @@
   const SCAN_EVERY_MS = 5000;
   const MAX_ATTEMPTS = 2;                 // tentativas por chamado antes de pausar
   const RETRY_AFTER_MS = 10 * 60 * 1000;  // depois de pausar, tenta de novo após 10 min
-  const PRE_SEND_MAX_FAILS = 2;           // falhas de UI antes do Enviar antes de recuar
-  const PRE_SEND_RETRY_MS = 60 * 1000;    // espera antes de tentar abrir o modal novamente
+  const PRE_SEND_SHORT_AFTER = 2;         // falhas de UI antes do Enviar para recuo curto
+  const PRE_SEND_MAX_FAILS = 4;           // falhas de UI acumuladas antes da pausa de 10 min
+  const PRE_SEND_RETRY_MS = 60 * 1000;    // espera curta antes de tentar abrir o modal novamente
   const MAX_LOGS = 5;
   const ATTEMPTS_KEY = 'glpiPlanejadorTentativas';
+  const PRE_SEND_KEY = 'glpiPlanejadorPreEnvio';
   const SENT_KEY = 'glpiPlanejadorEnviados';   // chamados do último envio (para desmarcar na volta)
   const ON_NOVO_KEY = 'glpiPlanejadorNaListaNovo'; // esta aba já esteve na lista de chamados Novo
   const DEFAULTS = { enabled: true, autoRefresh: true, refreshSeconds: 60 };
@@ -19,8 +21,6 @@
   let lastLogged = '';
   let timer = null;
   let novoList = null;   // resultado de isNovoList() para esta página
-  let preSendFails = 0;
-  let preSendRetryAt = 0;
   let unloading = false;
   window.addEventListener('beforeunload', () => { unloading = true; });
   window.addEventListener('pageshow', () => { unloading = false; });
@@ -124,6 +124,23 @@
     saveAttempts(attempts);
   }
 
+  // Falhas de UI antes do Enviar sobrevivem ao reload para evitar laço infinito.
+  function getPreSendState() {
+    try {
+      const raw = JSON.parse(sessionStorage.getItem(PRE_SEND_KEY) || 'null');
+      if (raw && typeof raw.count === 'number' && Date.now() - (raw.ts || 0) <= RETRY_AFTER_MS) {
+        return { count: raw.count, ts: raw.ts || 0, retryAt: raw.retryAt || 0 };
+      }
+    } catch (_) { /* ignora */ }
+    return { count: 0, ts: 0, retryAt: 0 };
+  }
+  function savePreSendState(state) {
+    try { sessionStorage.setItem(PRE_SEND_KEY, JSON.stringify(state)); } catch (_) { /* ignora */ }
+  }
+  function clearPreSendState() {
+    try { sessionStorage.removeItem(PRE_SEND_KEY); } catch (_) { /* ignora */ }
+  }
+
   // ------------------------------------------------------- lista de chamados
   function isTicketList() {
     return /\/front\/ticket\.php$/.test(location.pathname);
@@ -167,7 +184,7 @@
       return true;
     }
     const withinGrace = Date.now() - loadedAt < 8000;
-    const statusLoading = statusCrits.some(c => c.value === undefined || c.value === '');
+    const statusLoading = statusCrits.some(c => !c.searchtype || c.value === undefined || c.value === '');
     const statusDefinitiveOther = statusCrits.length > 0 && !statusLoading;
     const stillLoading = withinGrace && !trash && !widened && (statusLoading || !statusDefinitiveOther);
     if (!stillLoading) novoList = false;
@@ -452,7 +469,12 @@
       await logOnce(`Chamado(s) ${novos.map(n => '#' + n.id).join(', ')} continuam Novo após ${MAX_ATTEMPTS} tentativas; pausei por 10 min. Use "Executar agora" para forçar.`);
       return false;
     }
-    if (!force && Date.now() < preSendRetryAt) return false;
+    const preSend = getPreSendState();
+    if (!force && Date.now() < preSend.retryAt) {
+      // No 1º recuo curto (2 falhas) espera 1 min sem recarregar antes da hora;
+      // a partir da 3ª falha ou na pausa de 10 min libera maybeRefresh (o sessionStorage mantém o bloqueio).
+      return preSend.count === PRE_SEND_SHORT_AFTER;
+    }
 
     const ids = todo.map(n => n.id);
     let submitted = false;
@@ -469,30 +491,39 @@
       if (!dialog) throw new Error('cliquei em Ações mas a janela não abriu');
 
       const send = await fillActionDialog(dialog);
-      preSendFails = 0;
-      preSendRetryAt = 0;
+      clearPreSendState();
       markAttempts(ids);
       await log(`Enviando "Em atendimento (planejado)" para ${ids.length} chamado(s): ${ids.map(i => '#' + i).join(', ')}`);
       try { sessionStorage.setItem(SENT_KEY, JSON.stringify(ids)); } catch (_) { /* ignora */ }
       submitted = true;
       send.click();
 
-      // O GLPI normalmente recarrega a lista sozinho. Se a janela não fechar, registra falha
-      // sem cancelar o envio; se fechar sem recarregar a página, força o recarregamento aqui.
-      const closed = await waitFor(() => !document.contains(dialog) || !visible(dialog), 20000);
+      // O GLPI normalmente recarrega a lista sozinho. Se a janela não fechar em 20 s
+      // sem a página começar a recarregar, fecha a janela para não travar os ciclos seguintes;
+      // se fechar sem recarregar a página, força o recarregamento aqui.
+      const closed = await waitFor(() => unloading || !document.contains(dialog) || !visible(dialog), 20000);
+      if (unloading) return true;
       if (!closed) throw new Error('cliquei em Enviar mas a janela Ações não fechou');
       await waitUnthrottled(1500);
       if (!unloading) location.reload();
     } catch (error) {
       if (submitted) {
-        await log(`Falha após clicar em Enviar: ${error?.message || error} (o GLPI pode ainda estar processando o envio)`);
+        if (unloading) return true;
+        await closeDialog();
+        await log(`Falha após clicar em Enviar: ${error?.message || error} (fechei a janela; o GLPI pode ainda estar processando)`);
       } else {
-        preSendFails++;
+        const prev = getPreSendState();
+        const count = prev.count + 1;
+        let retryAt = 0;
         let note = '';
-        if (preSendFails >= PRE_SEND_MAX_FAILS) {
-          preSendRetryAt = Date.now() + PRE_SEND_RETRY_MS;
+        if (count >= PRE_SEND_MAX_FAILS) {
+          retryAt = Date.now() + RETRY_AFTER_MS;
+          note = ' (pausado por 10 min; use "Executar agora" para forçar)';
+        } else if (count >= PRE_SEND_SHORT_AFTER) {
+          retryAt = Date.now() + PRE_SEND_RETRY_MS;
           note = ' (aguardando 1 min antes de tentar de novo)';
         }
+        savePreSendState({ count, ts: Date.now(), retryAt });
         await closeDialog();
         for (const n of todo) { try { setChecked(n.cb, false); } catch (_) { /* linha já saiu da página */ } }
         await log(`Falha: ${error?.message || error}${note}`);
@@ -559,6 +590,9 @@
       // Fora da lista de chamados Novo não marca, não envia e não recarrega nada.
       const wasUnknown = novoList === null;
       if (!isNovoList()) {
+        if (wasUnknown && novoList === false && wasOnNovoList()) {
+          chrome.runtime.sendMessage({ type: 'keep-awake', enabled: false }).catch(() => { /* ignora */ });
+        }
         if (force) {
           await log('Esta lista não é a de chamados Novo (filtro "Status é Novo"). Não alterei nada.');
         } else if (novoList === false && wasOnNovoList()) {
@@ -567,7 +601,7 @@
         return;
       }
       if (wasUnknown) {
-        chrome.runtime.sendMessage({ type: 'keep-awake' }).catch(() => { /* ignora */ });
+        chrome.runtime.sendMessage({ type: 'keep-awake', enabled: true }).catch(() => { /* ignora */ });
       }
       try { sessionStorage.setItem(ON_NOVO_KEY, '1'); } catch (_) { /* ignora */ }
       const handled = await processNovos(force);

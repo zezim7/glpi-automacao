@@ -55,13 +55,13 @@ Deixe um Chrome/janela só com a lista de chamados aberta e navegue em outra jan
   site do GLPI às exceções para o monitoramento não parar.
 
 ## Novidades da 1.4.1
-- Evita o descarte automático de memória apenas nas abas filtradas por "Status é Novo".
+- Evita o descarte automático de memória apenas nas abas filtradas por "Status é Novo" (e libera novamente se a aba sair dessa lista).
 - Não grava o parâmetro reset=reset na URL fixada ao recarregar a lista.
 - Não trava 8 s esperando em listas cujo filtro já carregou com outro status, lixeira ou "OU".
-- Falhas transitórias antes de clicar em Enviar não queimam as tentativas do chamado (aplicam pausa curta de 1 min após 2 falhas seguidas de interface).
-- Depois de clicar em Enviar, usa espera via service worker (sem atraso de aba oculta) e não fecha/desmarca a janela se o envio já foi disparado.
+- Falhas transitórias antes de clicar em Enviar não queimam as tentativas do chamado, usam recuo curto de 1 min (persistido no sessionStorage) e pausam por 10 min após 4 falhas acumuladas para evitar laço infinito.
+- Depois de clicar em Enviar, usa espera via service worker (sem atraso de aba oculta), respeita recarregamento já iniciado e fecha a janela se travar aberta por 20 s sem recarregar.
 - Desmarcação automática da volta (clearOwnSelection) agora aguarda um ciclo do navegador antes de reler a tabela.
-- Popup não sobrescreve o campo de segundos enquanto você digita, não apaga o log de outra aba ao clicar em "Executar agora" fora do GLPI e exibe o histórico recente (últimas 5 mensagens).
+- Popup não sobrescreve o campo de segundos enquanto você digita, não apaga o log de outra aba ao clicar em "Executar agora" fora do GLPI e exibe as mensagens anteriores sem duplicar a última.
 - Inclui as melhorias de 29/11/2026: agendamento via queueMicrotask no MutationObserver, leitura ordenada/filtrada de critérios, suporte a botão "Ações N", limpeza de seleção antes do fallback do Select2 e nova tentativa em is-active.
 
 ## Novidades da 1.4.0
