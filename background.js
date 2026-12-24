@@ -24,16 +24,28 @@ chrome.alarms.onAlarm.addListener(async alarm => {
   // Sem permissão de host a URL da aba não vem preenchida; tudo bem: só a lista de
   // chamados tem o content script, nas outras abas a mensagem falha em silêncio.
   const tabs = await chrome.tabs.query({ active: true });
-  for (const tab of tabs) poke(tab.id);
+  for (const tab of tabs) {
+    if (tab.id != null) poke(tab.id);
+  }
 });
 
 // Ao voltar para a aba do GLPI, verifica na hora.
 chrome.tabs.onActivated.addListener(({ tabId }) => poke(tabId));
 
+// Impede o Chrome/Edge (Economia de memória) de descartar a aba do GLPI em segundo plano.
+function keepAwake(tab) {
+  if (tab?.id != null && tab.autoDiscardable !== false) {
+    chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => { /* aba fechou */ });
+  }
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg?.type !== 'is-active' || !sender.tab) return false;
   chrome.tabs.get(sender.tab.id)
-    .then(tab => sendResponse({ active: !!tab.active }))
+    .then(tab => {
+      keepAwake(tab);
+      sendResponse({ active: !!tab.active });
+    })
     .catch(() => sendResponse({ active: false }));
   return true;
 });

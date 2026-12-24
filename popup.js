@@ -18,6 +18,10 @@ $('toggle').addEventListener('click', async () => {
   refresh();
 });
 $('auto').addEventListener('change', () => chrome.storage.local.set({autoRefresh: $('auto').checked}));
+$('secs').addEventListener('input', () => {
+  const raw = parseInt($('secs').value, 10);
+  if (raw >= 15) chrome.storage.local.set({refreshSeconds: raw});
+});
 $('secs').addEventListener('change', () => {
   const v = Math.max(15, parseInt($('secs').value, 10) || 60);
   $('secs').value = v;
@@ -28,6 +32,7 @@ $('run').addEventListener('click', async () => {
   $('last').textContent = 'Executando…';
   try {
     const [tab] = await chrome.tabs.query({active:true, currentWindow:true});
+    if (!tab?.id) throw new Error('Nenhuma aba ativa encontrada.');
     await chrome.tabs.sendMessage(tab.id, {type:'run-now'});
   } catch (error) {
     // Quando dá certo, o GLPI recarrega a página ao enviar e o canal fecha antes da
@@ -41,5 +46,8 @@ $('run').addEventListener('click', async () => {
   }
   $('run').disabled = false;
   refresh();
+});
+chrome.storage.onChanged.addListener((_changes, area) => {
+  if (area === 'local') refresh();
 });
 refresh();

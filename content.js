@@ -39,12 +39,20 @@
         obs?.disconnect(); clearTimeout(limit); clearInterval(poll);
         resolve(value);
       };
+      let scheduled = false;
       const check = () => {
+        scheduled = false;
+        if (done) return;
         let value = null;
         try { value = fn(); } catch (_) { /* tenta de novo na próxima mutação */ }
         if (value) finish(value);
       };
-      obs = new MutationObserver(check);
+      const scheduleCheck = () => {
+        if (done || scheduled) return;
+        scheduled = true;
+        queueMicrotask(check);
+      };
+      obs = new MutationObserver(scheduleCheck);
       obs.observe(document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
       limit = setTimeout(() => finish(null), timeout);
       poll = setInterval(check, 250);
@@ -107,18 +115,21 @@
   function readCriteria() {
     const crits = new Map();
     for (const el of document.querySelectorAll('[name^="criteria["]')) {
+      if (el.disabled) continue;
+      if ((el.type === 'checkbox' || el.type === 'radio') && !el.checked) continue;
       const m = /^criteria\[(\d+)\]\[(\w+)\]$/.exec(el.name);
       if (!m) continue;
-      if (!crits.has(m[1])) crits.set(m[1], {});
-      crits.get(m[1])[m[2]] = el.value;
+      const idx = Number(m[1]);
+      if (!crits.has(idx)) crits.set(idx, {});
+      crits.get(idx)[m[2]] = el.value;
     }
-    return [...crits.values()];
+    return [...crits.entries()].sort((a, b) => a[0] - b[0]).map(([, c]) => c);
   }
 
   // Só age na lista "dos novos chamados": a busca tem Status é Novo (campo 12,
   // "é", valor 1), nenhum "OU" que traga chamados de outro status e não é a
-  // lixeira. Lido uma vez por página: é o filtro que a lista está mostrando,
-  // mesmo que alguém mexa no formulário depois sem clicar em Pesquisar.
+  // lixeira. Só trava em "false" depois que os valores dos critérios terminaram
+  // de carregar (evita race condition com o AJAX do GLPI no carregamento).
   function isNovoList() {
     if (novoList !== null) return novoList;
     const crits = readCriteria();
@@ -128,9 +139,16 @@
     const widened = crits.slice(1).some(c => /OR/i.test(c.link || ''));
     const novo = crits.some(c => c.field === '12' && c.searchtype === 'equals' && c.value === '1'
       && !/NOT/i.test(c.link || '') && c.meta !== '1' && (!c.itemtype || c.itemtype === 'Ticket'));
-    novoList = novo && !widened && !trash;
-    if (novoList) pinFilterInUrl(crits);
-    return novoList;
+    const result = novo && !widened && !trash;
+    if (result) {
+      novoList = true;
+      pinFilterInUrl(crits);
+      return true;
+    }
+    const stillLoading = crits.some(c => c.field === '12' && (c.value === undefined || c.value === ''))
+      || Date.now() - loadedAt < 8000;
+    if (!stillLoading) novoList = false;
+    return false;
   }
 
   function wasOnNovoList() {
@@ -143,7 +161,8 @@
   function pinFilterInUrl(crits) {
     if (/[?&]criteria/.test(location.search)) return;
     if (crits.some(c => !('field' in c))) return; // tem grupo: deixa como está
-    const params = new URLSearchParams();
+    const params = new URLSearchParams(location.search);
+    if (!params.has('is_deleted')) params.set('is_deleted', '0');
     crits.forEach((c, i) => {
       for (const [key, value] of Object.entries(c)) params.set(`criteria[${i}][${key}]`, value);
     });
@@ -220,7 +239,11 @@
   const MODAL_SELECTOR = '.modal.show,.modal[style*="display: block"],.ui-dialog,dialog[open],[role="dialog"]';
 
   function openModals() {
-    return [...document.querySelectorAll(MODAL_SELECTOR)].filter(visible);
+    return [...document.querySelectorAll(MODAL_SELECTOR)].filter(el =>
+      visible(el)
+      && el.getAttribute('aria-hidden') !== 'true'
+      && !el.matches('.toast,.alert,.popover,.tooltip')
+    );
   }
 
   // Só reconhece a janela real (modal visível com título "Ações"). Não usa mais
@@ -248,7 +271,7 @@
   function findActionsButton() {
     return [...document.querySelectorAll('button,a,[role="button"]')]
       .filter(visible)
-      .find(el => !el.closest(MODAL_SELECTOR) && norm(textOf(el)) === 'acoes') || null;
+      .find(el => !el.closest(MODAL_SELECTOR) && /^acoes(\s+\d+)?$/.test(norm(textOf(el)))) || null;
   }
 
   // ------------------------------------------- <select> (inclusive os do select2)
@@ -328,6 +351,12 @@
     setSelectValue(hit.select, hit.option);            // reforça o evento "change"
     next = await waitFor(nextFinder, 4000);
     if (next) return next;
+    // Limpa a seleção no <select> antes do Plano B: se o valor já estiver selecionado,
+    // o Select2 ignora o clique na mesma opção e não dispara o evento "change".
+    if (hit.select.value === hit.option.value) {
+      hit.select.selectedIndex = -1;
+      hit.option.selected = false;
+    }
     if (await pickViaSelect2(hit.select, hit.option)) next = await waitFor(nextFinder, 6000);
     return next;
   }
@@ -364,20 +393,25 @@
   // ----------------------------------------------------------------- execução
   async function processNovos(force) {
     if (openModals().length) {             // há uma janela aberta (não é nossa): não mexe
-      if (force) await log('Há uma janela aberta na página do GLPI. Feche-a e tente de novo.');
+      const msg = 'Há uma janela aberta na página do GLPI. Feche-a para a automação continuar.';
+      if (force) await log(msg); else await logOnce(msg);
       return true;
     }
 
-    let rows = collectRows();
-    if (!rows.tableFound) {
+    clearOwnSelection();
+    const { tableFound, novos, foreignChecked, others } = collectRows();
+    if (!tableFound) {
       if (force) await log('Não encontrei a tabela de chamados com a coluna Status nesta página.');
       return false;
     }
-    if (clearOwnSelection()) rows = collectRows();
-    const { novos, foreignChecked, others } = rows;
+    if (foreignChecked.length) {
+      await logOnce('Há chamados que NÃO são Novo marcados na lista. Desmarque-os para a automação continuar (evita alterar o chamado errado).');
+      return true;
+    }
     if (others) {                          // segunda trava: na lista Novo todos são Novo
-      if (force) await log('A lista tem chamados que não estão com status Novo. Não alterei nada.');
-      return false;
+      const msg = 'A lista tem chamados que não estão com status Novo. Não alterei nada.';
+      if (force) await log(msg); else await logOnce(msg);
+      return true;
     }
     if (!novos.length) {
       if (force) await log('Nenhum chamado com status Novo nesta página.');
@@ -389,10 +423,6 @@
     if (!todo.length) {
       await logOnce(`Chamado(s) ${novos.map(n => '#' + n.id).join(', ')} continuam Novo após ${MAX_ATTEMPTS} tentativas; pausei por 10 min. Use "Executar agora" para forçar.`);
       return false;
-    }
-    if (foreignChecked.length) {
-      await logOnce('Há chamados que NÃO são Novo marcados na lista. Desmarque-os para a automação continuar (evita alterar o chamado errado).');
-      return true;
     }
 
     const ids = todo.map(n => n.id);
@@ -414,8 +444,10 @@
       try { sessionStorage.setItem(SENT_KEY, JSON.stringify(ids)); } catch (_) { /* ignora */ }
       send.click();
 
-      // O GLPI normalmente recarrega a lista sozinho. Se não recarregar, recarrega aqui.
-      await waitFor(() => !document.contains(dialog) || !visible(dialog), 20000);
+      // O GLPI normalmente recarrega a lista sozinho. Se a janela não fechar, registra falha;
+      // se fechar sem recarregar a página, força o recarregamento aqui.
+      const closed = await waitFor(() => !document.contains(dialog) || !visible(dialog), 20000);
+      if (!closed) throw new Error('cliquei em Enviar mas a janela Ações não fechou');
       await sleep(1500);
       location.reload();
     } catch (error) {
@@ -430,8 +462,11 @@
   // outra ou em outro monitor continua valendo; trocar para outra aba da mesma
   // janela pausa. Quem sabe isso é o service worker (a página não enxerga).
   async function tabIsActive() {
-    try { return !!(await chrome.runtime.sendMessage({ type: 'is-active' }))?.active; }
-    catch (_) { return false; }
+    for (let i = 0; i < 2; i++) {
+      try { return !!(await chrome.runtime.sendMessage({ type: 'is-active' }))?.active; }
+      catch (_) { if (i === 0) await yieldTask(); }
+    }
+    return false;
   }
 
   function userIsTyping() {
@@ -472,7 +507,7 @@
       if (!isNovoList()) {
         if (force) {
           await log('Esta lista não é a de chamados Novo (filtro "Status é Novo"). Não alterei nada.');
-        } else if (wasOnNovoList()) {
+        } else if (novoList === false && wasOnNovoList()) {
           await logOnce('A aba do GLPI saiu da lista de chamados Novo. A automação fica parada até você voltar para o filtro "Status é Novo".');
         }
         return;
