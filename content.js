@@ -6,6 +6,9 @@
   const SCAN_EVERY_MS = 5000;
   const MAX_ATTEMPTS = 2;                 // tentativas por chamado antes de pausar
   const RETRY_AFTER_MS = 10 * 60 * 1000;  // depois de pausar, tenta de novo após 10 min
+  const PRE_SEND_MAX_FAILS = 2;           // falhas de UI antes do Enviar antes de recuar
+  const PRE_SEND_RETRY_MS = 60 * 1000;    // espera antes de tentar abrir o modal novamente
+  const MAX_LOGS = 5;
   const ATTEMPTS_KEY = 'glpiPlanejadorTentativas';
   const SENT_KEY = 'glpiPlanejadorEnviados';   // chamados do último envio (para desmarcar na volta)
   const ON_NOVO_KEY = 'glpiPlanejadorNaListaNovo'; // esta aba já esteve na lista de chamados Novo
@@ -16,6 +19,11 @@
   let lastLogged = '';
   let timer = null;
   let novoList = null;   // resultado de isNovoList() para esta página
+  let preSendFails = 0;
+  let preSendRetryAt = 0;
+  let unloading = false;
+  window.addEventListener('beforeunload', () => { unloading = true; });
+  window.addEventListener('pageshow', () => { unloading = false; });
 
   // ---------------------------------------------------------------- utilidades
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -67,11 +75,23 @@
     ch.port2.postMessage(0);
   });
 
+  // Atraso via service worker para não sofrer throttling de abas ocultas; cai em setTimeout se falhar.
+  async function waitUnthrottled(ms) {
+    try {
+      await chrome.runtime.sendMessage({ type: 'delay', ms });
+    } catch (_) {
+      await sleep(ms);
+    }
+  }
+
   async function log(msg) {
     console.info(`[${SOURCE}] ${msg}`);
     lastLogged = msg;
+    const at = new Date().toLocaleString('pt-BR');
     try {
-      await chrome.storage.local.set({ lastMessage: msg, lastAt: new Date().toLocaleString('pt-BR') });
+      const { lastLogs } = await chrome.storage.local.get({ lastLogs: [] });
+      const history = [{ msg, at }, ...(Array.isArray(lastLogs) ? lastLogs : [])].slice(0, MAX_LOGS);
+      await chrome.storage.local.set({ lastMessage: msg, lastAt: at, lastLogs: history });
     } catch (_) { /* extensão recarregada: ignora */ }
   }
   async function logOnce(msg) { if (msg !== lastLogged) await log(msg); }
@@ -137,16 +157,19 @@
     const trash = [...document.querySelectorAll('input[name="is_deleted"]')]
       .some(el => (el.type === 'checkbox' ? el.checked : el.value === '1'));
     const widened = crits.slice(1).some(c => /OR/i.test(c.link || ''));
-    const novo = crits.some(c => c.field === '12' && c.searchtype === 'equals' && c.value === '1'
-      && !/NOT/i.test(c.link || '') && c.meta !== '1' && (!c.itemtype || c.itemtype === 'Ticket'));
+    const statusCrits = crits.filter(c => c.field === '12' && c.meta !== '1' && (!c.itemtype || c.itemtype === 'Ticket'));
+    const novo = statusCrits.some(c => c.searchtype === 'equals' && c.value === '1'
+      && !/NOT/i.test(c.link || ''));
     const result = novo && !widened && !trash;
     if (result) {
       novoList = true;
       pinFilterInUrl(crits);
       return true;
     }
-    const stillLoading = crits.some(c => c.field === '12' && (c.value === undefined || c.value === ''))
-      || Date.now() - loadedAt < 8000;
+    const withinGrace = Date.now() - loadedAt < 8000;
+    const statusLoading = statusCrits.some(c => c.value === undefined || c.value === '');
+    const statusDefinitiveOther = statusCrits.length > 0 && !statusLoading;
+    const stillLoading = withinGrace && !trash && !widened && (statusLoading || !statusDefinitiveOther);
     if (!stillLoading) novoList = false;
     return false;
   }
@@ -162,6 +185,7 @@
     if (/[?&]criteria/.test(location.search)) return;
     if (crits.some(c => !('field' in c))) return; // tem grupo: deixa como está
     const params = new URLSearchParams(location.search);
+    params.delete('reset');
     if (!params.has('is_deleted')) params.set('is_deleted', '0');
     crits.forEach((c, i) => {
       for (const [key, value] of Object.entries(c)) params.set(`criteria[${i}][${key}]`, value);
@@ -228,11 +252,15 @@
     try { sent = JSON.parse(sessionStorage.getItem(SENT_KEY) || 'null'); } catch (_) { /* ignora */ }
     if (!Array.isArray(sent)) return false;
     try { sessionStorage.removeItem(SENT_KEY); } catch (_) { /* ignora */ }
+    let cleared = false;
     for (const cb of document.querySelectorAll('table tbody input[type="checkbox"]:checked')) {
       const row = cb.closest('tr');
-      if (row && sent.includes(ticketId(row))) cb.click();
+      if (row && sent.includes(ticketId(row))) {
+        cb.click();
+        cleared = true;
+      }
     }
-    return true;
+    return cleared;
   }
 
   // ------------------------------------------------------------ janela "Ações"
@@ -398,7 +426,7 @@
       return true;
     }
 
-    clearOwnSelection();
+    if (clearOwnSelection()) await yieldTask();
     const { tableFound, novos, foreignChecked, others } = collectRows();
     if (!tableFound) {
       if (force) await log('Não encontrei a tabela de chamados com a coluna Status nesta página.');
@@ -424,9 +452,10 @@
       await logOnce(`Chamado(s) ${novos.map(n => '#' + n.id).join(', ')} continuam Novo após ${MAX_ATTEMPTS} tentativas; pausei por 10 min. Use "Executar agora" para forçar.`);
       return false;
     }
+    if (!force && Date.now() < preSendRetryAt) return false;
 
     const ids = todo.map(n => n.id);
-    markAttempts(ids);
+    let submitted = false;
     try {
       for (const n of novos) setChecked(n.cb, todo.includes(n));
       await yieldTask();
@@ -440,20 +469,34 @@
       if (!dialog) throw new Error('cliquei em Ações mas a janela não abriu');
 
       const send = await fillActionDialog(dialog);
+      preSendFails = 0;
+      preSendRetryAt = 0;
+      markAttempts(ids);
       await log(`Enviando "Em atendimento (planejado)" para ${ids.length} chamado(s): ${ids.map(i => '#' + i).join(', ')}`);
       try { sessionStorage.setItem(SENT_KEY, JSON.stringify(ids)); } catch (_) { /* ignora */ }
+      submitted = true;
       send.click();
 
-      // O GLPI normalmente recarrega a lista sozinho. Se a janela não fechar, registra falha;
-      // se fechar sem recarregar a página, força o recarregamento aqui.
+      // O GLPI normalmente recarrega a lista sozinho. Se a janela não fechar, registra falha
+      // sem cancelar o envio; se fechar sem recarregar a página, força o recarregamento aqui.
       const closed = await waitFor(() => !document.contains(dialog) || !visible(dialog), 20000);
       if (!closed) throw new Error('cliquei em Enviar mas a janela Ações não fechou');
-      await sleep(1500);
-      location.reload();
+      await waitUnthrottled(1500);
+      if (!unloading) location.reload();
     } catch (error) {
-      await closeDialog();
-      for (const n of todo) { try { setChecked(n.cb, false); } catch (_) { /* linha já saiu da página */ } }
-      await log(`Falha: ${error?.message || error}`);
+      if (submitted) {
+        await log(`Falha após clicar em Enviar: ${error?.message || error} (o GLPI pode ainda estar processando o envio)`);
+      } else {
+        preSendFails++;
+        let note = '';
+        if (preSendFails >= PRE_SEND_MAX_FAILS) {
+          preSendRetryAt = Date.now() + PRE_SEND_RETRY_MS;
+          note = ' (aguardando 1 min antes de tentar de novo)';
+        }
+        await closeDialog();
+        for (const n of todo) { try { setChecked(n.cb, false); } catch (_) { /* linha já saiu da página */ } }
+        await log(`Falha: ${error?.message || error}${note}`);
+      }
     }
     return true;
   }
@@ -461,10 +504,20 @@
   // "Aba ativa" = a aba selecionada na SUA janela. Janela minimizada, atrás de
   // outra ou em outro monitor continua valendo; trocar para outra aba da mesma
   // janela pausa. Quem sabe isso é o service worker (a página não enxerga).
-  async function tabIsActive() {
+  async function tabIsActive(keepAwake = false) {
     for (let i = 0; i < 2; i++) {
-      try { return !!(await chrome.runtime.sendMessage({ type: 'is-active' }))?.active; }
+      try { return !!(await chrome.runtime.sendMessage({ type: 'is-active', keepAwake }))?.active; }
       catch (_) { if (i === 0) await yieldTask(); }
+    }
+    return false;
+  }
+
+  function hasCheckedTicket() {
+    for (const table of document.querySelectorAll('table')) {
+      if (!visible(table) || statusIndex(table) < 0) continue;
+      for (const row of table.querySelectorAll('tbody tr')) {
+        if (visible(row) && row.querySelector('input[type="checkbox"]:checked')) return true;
+      }
     }
     return false;
   }
@@ -481,7 +534,7 @@
     const secs = Math.max(15, Number(cfg.refreshSeconds) || 60);
     if (Date.now() - loadedAt < secs * 1000) return;
     if (openModals().length || userIsTyping()) return;
-    if (document.querySelector('table tbody input[type="checkbox"]:checked')) return; // usuário selecionando
+    if (hasCheckedTicket()) return; // usuário selecionando
     location.reload();
   }
 
@@ -502,8 +555,9 @@
     try {
       const cfg = await getCfg();
       if (!force && !cfg.enabled) return;
-      if (!force && !(await tabIsActive())) return;
+      if (!force && !(await tabIsActive(novoList === true))) return;
       // Fora da lista de chamados Novo não marca, não envia e não recarrega nada.
+      const wasUnknown = novoList === null;
       if (!isNovoList()) {
         if (force) {
           await log('Esta lista não é a de chamados Novo (filtro "Status é Novo"). Não alterei nada.');
@@ -511,6 +565,9 @@
           await logOnce('A aba do GLPI saiu da lista de chamados Novo. A automação fica parada até você voltar para o filtro "Status é Novo".');
         }
         return;
+      }
+      if (wasUnknown) {
+        chrome.runtime.sendMessage({ type: 'keep-awake' }).catch(() => { /* ignora */ });
       }
       try { sessionStorage.setItem(ON_NOVO_KEY, '1'); } catch (_) { /* ignora */ }
       const handled = await processNovos(force);

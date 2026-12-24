@@ -40,10 +40,21 @@ function keepAwake(tab) {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg?.type !== 'is-active' || !sender.tab) return false;
+  if (msg?.type === 'delay') {
+    const ms = Math.min(5000, Math.max(0, Number(msg.ms) || 0));
+    setTimeout(() => sendResponse({ ok: true }), ms);
+    return true;
+  }
+  if (!sender.tab) return false;
+  if (msg?.type === 'keep-awake') {
+    keepAwake(sender.tab);
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg?.type !== 'is-active') return false;
   chrome.tabs.get(sender.tab.id)
     .then(tab => {
-      keepAwake(tab);
+      if (msg.keepAwake === true) keepAwake(tab);
       sendResponse({ active: !!tab.active });
     })
     .catch(() => sendResponse({ active: false }));

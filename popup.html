@@ -7,6 +7,8 @@
  button.sec{background:#e5e7eb;color:#1f2937} button:disabled{opacity:.6;cursor:wait}
  .row{display:flex;gap:8px;margin:10px 0}.state{padding:9px;background:#f3f4f6;border-radius:5px;margin:10px 0}
  .small{color:#5b6472;font-size:12px} label{display:flex;align-items:center;gap:6px;margin:8px 0} input[type=number]{width:60px}
+ details{margin-top:8px;font-size:12px;color:#5b6472} summary{cursor:pointer}
+ ul{margin:6px 0 0;padding-left:16px} li{margin:4px 0;line-height:1.35}
 </style>
 <h1>GLPI Planejador</h1>
 <p>Regra: chamados com status <b>Novo</b> → <b>Em atendimento (planejado)</b>.</p>
@@ -14,5 +16,6 @@
 <div class="row"><button id="toggle">…</button><button id="run" class="sec">Executar agora</button></div>
 <label><input type="checkbox" id="auto"> Recarregar a lista a cada <input type="number" id="secs" min="15" step="5"> s</label>
 <p class="small" id="last"></p>
+<details id="historyBox" hidden><summary>Histórico recente</summary><ul id="history"></ul></details>
 <script src="popup.js"></script>
 </html>
